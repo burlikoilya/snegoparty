@@ -56,7 +56,7 @@ if [[ -z "$port" || -z "$bind" || ${#code} -lt 8 ]]; then
   exit 1
 fi
 install -d -m 755 "$app" "$app/public"
-install -m 644 server.py "$app/"
+install -m 644 server.py rounds.py decks.py "$app/"
 install -m 644 public/* "$app/public/"
 install -m 644 snegoparty.service "$unit"
 systemctl daemon-reload

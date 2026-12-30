@@ -15,9 +15,13 @@ import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))  # The systemd unit starts Python in isolated mode.
+import rounds
+from rounds import BadRequest, number, require
+
 DATA = Path(os.getenv("SNEG_DATA", ROOT / "data"))
 DB = DATA / "party.sqlite3"
-TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+TYPES = {".mp3": "audio/mpeg", ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".js": "text/javascript; charset=utf-8", ".json": "application/json",
          ".svg": "image/svg+xml", ".ttf": "font/ttf", ".webp": "image/webp", ".txt": "text/plain; charset=utf-8"}
 FILES = {"/" + p.name: (p.read_bytes(), TYPES[p.suffix]) for p in (ROOT / "public").iterdir()
@@ -47,6 +51,7 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 HINTS = {gid: g.pop("hint") for gid, g in GAMES.items()}
+rounds.configure(HINTS)
 FILES["/games.json"] = (encode(list(GAMES.values())), "application/json; charset=utf-8")
 LAN = tuple(map(ipaddress.ip_network, (
     "127.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8", "169.254.0.0/16"
@@ -61,19 +66,6 @@ def init_db():
     with closing(sqlite3.connect(DB)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS party (id INTEGER PRIMARY KEY, body BLOB NOT NULL)")
         db.execute("INSERT OR IGNORE INTO party VALUES(1,?)", (encode(blank()),))
-
-class BadRequest(Exception):
-    def __init__(self, message, status=400):
-        self.status = status
-        super().__init__(message)
-
-def require(condition, msg="Проверьте введённые данные.", status=400):
-    if not condition:
-        raise BadRequest(msg, status)
-
-def number(value, lower, upper):
-    require(type(value) is int and lower <= value <= upper, f"Нужно целое число от {lower} до {upper}.")
-    return value
 
 def clean_name(value, players):
     require(isinstance(value, str))
@@ -97,7 +89,19 @@ def mutate(s, arg):
     players = s["players"]
     active = s["active"]
     log = s["history"]
-    if op == "add":
+    def award(uid, delta):
+        p = find_player(s, uid)
+        change_score(p, delta)
+        log.insert(0, dict(id=secrets.token_hex(8), player=p["id"], delta=delta,
+                           game=active, at=now()))
+        del log[200:]
+
+    if active and rounds.stage(s, now()) == "done":
+        rounds.reveal(s, now())
+    if op == "round":
+        require(active and arg.get("game") == active, "Игра изменилась.", 409)
+        rounds.action(s, arg, now(), award)
+    elif op == "add":
         items = arg.get("names")
         require(isinstance(items, list) and items, "Введите имя участника.")
         require(len(players) + len(items) <= MAX_PLAYERS, "Можно добавить до 100 участников.")
@@ -112,13 +116,9 @@ def mutate(s, arg):
             s["history"] = [h for h in log if h["player"] != p["id"]]
     elif op == "score":
         require(arg.get("game") == active, "Текущая игра изменилась. Проверьте счёт.", 409)
-        p = find_player(s, arg.get("player"))
         delta = number(arg.get("delta"), -9999, 9999)
         require(delta, "Укажите ненулевое число.")
-        change_score(p, delta)
-        log.insert(0, dict(id=secrets.token_hex(8), player=p["id"], delta=delta,
-                           game=active, at=now()))
-        del log[200:]
+        award(arg.get("player"), delta)
     elif op == "undo":
         entry = next((h for h in log if h["id"] == arg.get("entry")), None)
         require(entry, "Запись уже отменена или недоступна.", 409)
@@ -131,11 +131,14 @@ def mutate(s, arg):
         seconds = GAMES[game]["seconds"]
         s["active"] = game
         s["timer"] = dict(duration=seconds, left=seconds * 1000, end=None)
+        rounds.make(s)
     elif op in ("finish", "cancel", "timer"):
         require(active is not None and arg.get("game") == active, "Эта игра уже не идёт.", 409)
         if op == "timer":
             timer = s["timer"]
             action = arg.get("action")
+            if action == "run" and not timer["end"]:
+                rounds.timer_change(s, action)
             if action == "reset":
                 duration = number(arg.get("duration"), 1, 3600)
                 timer.update(duration=duration, end=None, left=duration * 1000)
@@ -149,6 +152,8 @@ def mutate(s, arg):
                 timer.update(end=now() + left, left=left)
             else:
                 raise BadRequest("Нет такого действия.")
+            if action != "run":
+                rounds.timer_change(s, action)
         else:
             if op == "finish" and active not in s["played"]:
                 s["played"].append(active)
@@ -162,6 +167,20 @@ def mutate(s, arg):
             s["players"] = []
     else:
         raise BadRequest("Нет такой команды.")
+    if active and op in ("add", "remove", "rename"):
+        r = s["round"]
+        if r["phase"] == "ready" and active in (1, 5, 14, 28, 39, 43, 45) and not r.get("local"):
+            r["number"] -= 1
+            rounds.make(s)
+        elif r["phase"] == "ready" and active in rounds.TURNS and players:
+            ids = [p["id"] for p in players]
+            if r.get("turn") not in ids:
+                r["turn"] = ids[0]
+            if active in rounds.PAIRS:
+                r["partner"] = next((uid for uid in ids if uid != r["turn"]), None)
+    if not s["active"]:
+        s.pop("round", None)
+        s.pop("_play", None)
     s["rev"] += 1
 
 def access(arg=None, host=False):
@@ -169,13 +188,27 @@ def access(arg=None, host=False):
         if arg is not None:
             db.execute("BEGIN IMMEDIATE")
         state = json.loads(db.execute("SELECT body FROM party WHERE id=1").fetchone()[0])
+        # Upgrade an already running game on the first request after an update.
+        if state["active"] and not state.get("round"):
+            if arg is None:
+                db.execute("BEGIN IMMEDIATE")
+                state = json.loads(db.execute("SELECT body FROM party WHERE id=1").fetchone()[0])
+            if state["active"] and not state.get("round"):
+                previous = dict(state["timer"])
+                rounds.make(state)
+                if previous["end"]:
+                    rounds.timer_change(state, "run")
+                state["timer"] = previous
+                db.execute("UPDATE party SET body=? WHERE id=1", (encode(state),))
         if arg is not None:
             require(arg.get("rev") == state["rev"], "Данные изменились на другом экране. Проверьте и повторите.", 409)
             mutate(state, arg)
             db.execute("UPDATE party SET body=? WHERE id=1", (encode(state),))
+        stamp = now()
+        rounds.project(state, host, stamp)
         if not host:
             state["history"] = []
-        return dict(state=state, host=host, now=now(), protected=bool(PUBLIC_IP))
+        return dict(state=state, host=host, now=stamp, protected=bool(PUBLIC_IP))
 
 def authenticate(ip, code, allow_guest=False):
     with AUTH_LOCK:
@@ -239,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         self.send_header("Cache-Control", "no-cache" if etag else "no-store")
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)

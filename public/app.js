@@ -52,12 +52,13 @@ function accept(response,force=false){
   const {state:next,now}=response;
   if(next.rev<state.rev)return;
   offset=now-Date.now();
-  if(next.rev===state.rev && host===response.host && !force)return;
+  if(next.rev===state.rev && host===response.host && next.round?.phase===state.round?.phase && !force)return;
   const oldHost=host;
+  if(next.round?.key!==state.round?.key)RoundMedia.release();
   state=next;
   protectedSite=!!response.protected;
   host=response.host;
-  if(protectedSite && oldHost && !host && modal.open)modal.close();
+  if(oldHost && !host){RoundMedia.release();if(modal.open)modal.close()}
   if(!host)hints=null;
   if(ready){
     render();
@@ -227,13 +228,15 @@ function rankings(tv){
 function renderScreen(){
   const g=byId[state.active];
   $("#other").innerHTML=`<div class="tv-bar"><a class="brand" href="#games"><img alt="" src="/snow.svg" width="38">Снегопати</a><span>Сыграно ${state.played.length} из ${games.length}</span><button data-do="expand" class="gear" title="Полный экран" aria-label="Полный экран">${icon("expand")}</button></div>
-    <div class="tv-board ${g?'withgame':''}"><div class="tv-game">${g?`<div class="tv-cover">${art(g)}</div><h1>${esc(g.title)}</h1><strong class="timer"></strong><p>${esc(g.about)}</p><ol>${g.steps.map(x=>'<li>'+esc(x)+'</li>').join("")}</ol>`:'<h1>Новогодние игры</h1>'}</div>
+    <div class="tv-board ${g?'withgame':''}"><div class="tv-game">${g?`<div class="r-tv-heading"><h1>${esc(g.title)}</h1><strong class="timer"></strong></div>${RoundUI.stage(false)}`:'<h1>Новогодние игры</h1>'}</div>
     <div><h2>${icon("trophy",29)} Таблица лидеров</h2>${rankings(true)}</div></div>`;
+  RoundUI.mount();
 }
 
 
 let modalMode="", contextId=null, returnGame=null;
 function show(mode,content,id=null){
+  if(mode!=="round")RoundMedia.stop();
   modalMode=mode;contextId=id;
   modal.className="dialog-"+mode;
   modal.innerHTML=closeButton+content;
@@ -260,8 +263,9 @@ function rules(g){
 function openGame(id){
   const g=byId[id];if(!g)return;
   returnGame=null;
-  if(state.active===id && !guestView()){openRound(g);return}
+  if(state.active===id){openRound(g);return}
   show("game",`<div class="game-top"><div class="thumb">${art(g)}</div><div><span class="kicker">${types[g.cat][1]}</span><h2 id="modal-title">${esc(g.title)}</h2>${meta(g)}</div></div>
+    <div class="inside-round"><b>${icon("play",13)} Игровой раунд</b>${esc(RoundUI.guide[g.id])}</div>
     ${rules(g)}<div class="foot"><div class="error" role="alert"></div>${guestView()?screenLink():state.active?
     `<button class="btn muted full" data-do="game" data-id="${state.active}">К текущей игре ${icon("arrow")}</button>`:
     `<button data-do="start" data-id="${id}" class="btn primary full">${icon("play",17)}${state.played.includes(id)?"Сыграть ещё раз":"Начать игру"}</button>`}</div>`,id);
@@ -274,33 +278,34 @@ const fmt = n => `${String(Math.floor(n/60)).padStart(2,"0")}:${String(n%60).pad
 function tick(){
   if(!state.timer)return;
   const n=left();
+  RoundUI.tick();
   document.querySelectorAll(".timer").forEach(el=>{
     el.textContent=n?fmt(n):"Время!";
     el.classList.toggle("end",!n);
   });
-  const button=modal.querySelector('[data-do="run"],[data-do="pause"]');
-  if(button && !n && button.dataset.do!=="run"){
-    button.dataset.do="run";button.innerHTML=icon("play",17)+"Ещё раз";
-  }
 }
 function controls(){
-  const t=state.timer;
-  const running=t.end && left()>0;
+  if(!host)return `<div class="timer-panel"><strong class="timer"></strong>${protectedSite?"":'<button class="btn muted" data-do="join">Я ведущий</button>'}</div>`;
+  const r=state.round,live=r.phase==="playing",done=r.phase==="done";
+  const choose=(state.active===36&&r.cell===undefined)||(state.active===11&&!r.kind);
   return `<div class="timer-panel">
     <strong class="timer"></strong>
-    <button class="btn muted" data-do="${running?'pause':'run'}">${running?icon("pause",16)+"Пауза":icon("play",16)+(!left()?"Ещё раз":left()===t.duration?"Старт":"Дальше")}</button>
-    <button class="gear" data-do="rewind" title="Сбросить таймер" aria-label="Сбросить таймер">${icon("reset",19)}</button>
+    ${done?'<span class="kicker">Раунд окончен</span>':`<button class="btn ${live?"muted":"primary"}" data-do="${live?'pause':'run'}" ${choose?'disabled':''}>${live?icon("pause",16)+"Пауза":icon("play",16)+(r.phase==="paused"?"Продолжить":"Старт")}</button>`}
+    <button class="gear" data-do="rewind" title="Повторить задание" aria-label="Повторить задание">${icon("reset",19)}</button>
     <button class="gear" data-do="duration" title="Изменить время" aria-label="Изменить время">${icon("edit",17)}</button>
   </div>`;
 }
 function openRound(g){
   show("round",`<span class="kicker">Сейчас играем</span><h2 id="modal-title">${esc(g.title)}</h2>
   <div id="clockControls">${controls()}</div>
+  <div id="interactive">${RoundUI.stage(host)}</div>
   <details class="round-rules"><summary>Правила игры ${icon('down',18)}</summary>${rules(g)}</details>
-  <div class="row"><h3>Баллы</h3><button data-do="add" class="link">${icon('userplus',18)}Добавить</button></div>
+  ${host?`<div class="row"><h3>Баллы</h3><button data-do="add" class="link">${icon('userplus',18)}Добавить</button></div>
   <div id="round-list">${roundRows()}</div>
-  <div class="foot"><div class="error" role="alert"></div><div class="actions"><button data-do="cancel" class="btn muted">Отменить игру</button><button data-do="finish" class="btn primary">${icon("check",18)}Завершить</button></div></div>`,g.id);
+  <div class="foot"><div class="error" role="alert"></div><div class="actions"><button data-do="cancel" class="btn muted">Отменить игру</button><button data-do="finish" class="btn primary">${icon("check",18)}Завершить</button></div></div>`:screenLink()}`,g.id);
+  RoundUI.mount();
 }
+modal.addEventListener("close",()=>{if(!modal.open)RoundMedia.stop()});
 function roundRows(){
   return state.players.length?
   `<p class="note">Нажмите на счёт, чтобы изменить его на любое число.</p>${scoreRows()}`:
@@ -311,7 +316,9 @@ function refreshModal(){
     if(state.active!==contextId){modal.close();return}
     const y=modal.scrollTop;
     $("#clockControls").innerHTML=controls();
-    $("#round-list").innerHTML=roundRows();
+    if(!!$("#round-list")!==host){openRound(byId[contextId]);return}
+    if(host)$("#round-list").innerHTML=roundRows();
+    RoundUI.update();
     modal.scrollTop=y;tick();
   }else if(modalMode==="game")openGame(contextId);
   else if(modalMode==="settings")settings();
@@ -389,6 +396,7 @@ document.addEventListener("click", async e=>{
   switch(action){
     case "close":modal.close();break;
     case "noauth":auth.close();break;
+    case "join":if(await asHost())openGame(state.active);break;
     case "login":if(await asHost())settings();break;
     case "logout":
       if(protectedSite){
@@ -482,7 +490,7 @@ async function init(){
     accept(await request("/api/state"));
     ready=true;navigate();
     setInterval(tick,250);
-    setInterval(()=>{if(!document.hidden)poll()},2000);
+    setInterval(()=>{if(!document.hidden)poll()},1000);
   }catch(err){
     console.error(err);
     $("#offline").hidden=false;
