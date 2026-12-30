@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew Snegoparty IP certificate and reload nginx
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/snegoparty-certbot/bin/certbot renew --quiet --non-interactive --config-dir /etc/snegoparty-tls --work-dir /var/lib/snegoparty-certbot --logs-dir /var/log/snegoparty-certbot --deploy-hook "/usr/bin/systemctl reload nginx"

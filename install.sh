@@ -21,6 +21,10 @@ if [[ -L $config || -L $app || -L $unit ]]; then
   echo 'Обнаружена символическая ссылка на месте конфигурации, программы или службы. Проверьте пути.' >&2
   exit 1
 fi
+if [[ -f /etc/nginx/conf.d/snegoparty-https.conf ]] && ! grep -qs '^SNEG_PUBLIC_IP=.' "$config"; then
+  echo 'Уже настроен HTTPS. Запустите install-public.sh с IP сервера.' >&2
+  exit 1
+fi
 if [[ ! -f $config ]]; then
   port=${1:-8080}
   if [[ ! $port =~ ^[1-9][0-9]{3,4}$ ]] || (( port < 1024 || port > 65535 )); then
@@ -46,6 +50,7 @@ chown root:root "$config"
 port=$(sed -n 's/^PORT=//p' "$config")
 bind=$(sed -n 's/^SNEG_BIND=//p' "$config")
 code=$(sed -n 's/^SNEG_CODE=//p' "$config")
+public_ip=$(sed -n 's/^SNEG_PUBLIC_IP=//p' "$config")
 if [[ -z "$port" || -z "$bind" || ${#code} -lt 8 ]]; then
   echo 'Проверьте PORT, SNEG_BIND и SNEG_CODE в /etc/snegoparty.conf.' >&2
   exit 1
@@ -57,16 +62,18 @@ install -m 644 snegoparty.service "$unit"
 systemctl daemon-reload
 systemctl enable snegoparty.service
 systemctl restart snegoparty.service
-if ! /usr/bin/python3 -I - "$port" "$bind" <<'PY'
+if ! /usr/bin/python3 -I - "$port" "$bind" "$public_ip" <<'PY'
 from urllib.request import build_opener, ProxyHandler
 import json, sys, time
 server = "127.0.0.1" if sys.argv[2]=="0.0.0.0" else sys.argv[2]
-url = f"http://{server}:{sys.argv[1]}/api/state"
+public = bool(sys.argv[3])
+url = f"http://{server}:{sys.argv[1]}/api/" + ("health" if public else "state")
 opener = build_opener(ProxyHandler({}))
 for _ in range(25):
     try:
         with opener.open(url,timeout=1) as response:
-            if "players" in json.load(response)["state"]:
+            data = json.load(response)
+            if (data.get("protected") is True if public else "players" in data["state"]):
                 sys.exit(0)
     except (OSError, KeyError, ValueError):
         pass
@@ -78,6 +85,10 @@ then
   exit 1
 fi
 systemctl is-active --quiet snegoparty
+if [[ -n $public_ip ]]; then
+  echo "Приложение запущено на 127.0.0.1:$port в режиме HTTPS за nginx."
+  exit 0
+fi
 printf '\nСнегопати запущен. Код ведущего: %s\n' "$code"
 ips=$(hostname -I 2>/dev/null || true)
 if [[ "$bind" != '0.0.0.0' ]]; then ips="$bind"; else ips="127.0.0.1 $ips"; fi

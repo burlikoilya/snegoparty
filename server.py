@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Снегопати. Локальный сервер для одной вечеринки, Python 3.11+."""
+"""Снегопати. Сервер одной вечеринки для локальной сети или за nginx."""
 from contextlib import closing
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import ipaddress
@@ -24,6 +25,13 @@ FILES = {"/" + p.name: (p.read_bytes(), TYPES[p.suffix]) for p in (ROOT / "publi
 FILES["/"] = FILES["/index.html"]
 GAMES = {g["id"]: g for g in json.loads(FILES["/games.json"][0])}
 CODE = os.getenv("SNEG_CODE", "")
+PUBLIC_IP = os.getenv("SNEG_PUBLIC_IP", "")
+GUEST_CODE = os.getenv("SNEG_GUEST_CODE", "")
+COOKIE = "__Host-snegoparty"
+LIFETIME = 24 * 3600
+SESSIONS = {}
+LOGIN_FILES = frozenset(("/login.js", "/style.css", "/hero.webp", "/snow.svg",
+                         "/Manrope_400Regular.ttf", "/Manrope_700Bold.ttf"))
 TOKEN = secrets.token_urlsafe(32)
 AUTH_LOCK = threading.Lock()
 FAILS = {}
@@ -167,17 +175,57 @@ def access(arg=None, host=False):
             db.execute("UPDATE party SET body=? WHERE id=1", (encode(state),))
         if not host:
             state["history"] = []
-        return dict(state=state, host=host, now=now())
+        return dict(state=state, host=host, now=now(), protected=bool(PUBLIC_IP))
 
-def authenticate(ip, code):
+def authenticate(ip, code, allow_guest=False):
     with AUTH_LOCK:
         stamp = time.monotonic()
+        if len(FAILS) >= 4096:
+            for key, times in list(FAILS.items()):
+                if times[-1] <= stamp - 60:
+                    del FAILS[key]
+            require(ip in FAILS or len(FAILS) < 4096, "Попробуйте через минуту.", 429)
         failures = [t for t in FAILS.get(ip, []) if t > stamp - 60]
         require(len(failures) < 10, "Слишком много попыток. Подождите минуту.", 429)
-        if not isinstance(code, str) or not secrets.compare_digest(CODE.encode(), code.encode()):
+        value = code.encode() if isinstance(code, str) else b""
+        host = bool(CODE) and secrets.compare_digest(CODE.encode(), value)
+        guest = allow_guest and bool(GUEST_CODE) and secrets.compare_digest(GUEST_CODE.encode(), value)
+        if not host and not guest:
             FAILS[ip] = failures + [stamp]
-            raise BadRequest("Неверный код ведущего.", 403)
+            raise BadRequest("Неверный код." if allow_guest else "Неверный код ведущего.", 403)
         FAILS.pop(ip, None)
+        return host
+
+def session_id(header):
+    cookies = SimpleCookie()
+    try:
+        cookies.load(header)
+    except CookieError:
+        return ""
+    return cookies[COOKIE].value if COOKIE in cookies else ""
+
+def session_role(key):
+    with AUTH_LOCK:
+        deadline, role = SESSIONS.get(key, (0, None))
+        if deadline <= time.monotonic():
+            SESSIONS.pop(key, None)
+            return None
+        return role
+
+def session_cookie(old_key, host=None):
+    """Only session identifiers leave the server. Rotate on login and revoke on logout."""
+    with AUTH_LOCK:
+        SESSIONS.pop(old_key, None)
+        key, age = "", 0
+        if host is not None:
+            stamp = time.monotonic()
+            for sid, (deadline, _) in list(SESSIONS.items()):
+                if deadline <= stamp:
+                    del SESSIONS[sid]
+            require(len(SESSIONS) < 512, "Слишком много открытых сеансов.", 429)
+            key, age = secrets.token_urlsafe(32), LIFETIME
+            SESSIONS[key] = (stamp + age, host)
+    return f"{COOKIE}={key}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Strict"
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "Snegoparty"
@@ -186,13 +234,15 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(10)
 
-    def send_data(self, status, data, mime="application/json; charset=utf-8", etag=None):
+    def send_data(self, status, data, mime="application/json; charset=utf-8", etag=None, cookie=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         self.send_header("Cache-Control", "no-cache" if etag else "no-store")
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
         if etag:
             self.send_header("ETag", etag)
         if status != 304:
@@ -203,28 +253,59 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_route(self):
         path = urlsplit(self.path).path
-        host = secrets.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + TOKEN).encode())
+        ip = self.client_address[0]
+        cookie = None
+        if PUBLIC_IP:
+            require(ip == "127.0.0.1", "Нет доступа.", 403)
+            if path == "/api/health" and self.command == "GET":
+                return self.send_data(200, encode({"protected": True}))
+            require(self.headers.get("Host") == PUBLIC_IP and
+                    self.headers.get("X-Forwarded-Proto") == "https", "Требуется HTTPS.", 403)
+            ip = str(ipaddress.IPv4Address(self.headers.get("X-Real-IP", "")))
+            if self.command == "POST":
+                origin = self.headers.get("Origin")
+                require(origin in (None, "https://" + PUBLIC_IP), "Запрос отклонён.", 403)
+            sid = session_id(self.headers.get("Cookie", ""))
+            host = session_role(sid)
+            if host is None and path != "/api/login":
+                if self.command != "POST" and path in ("/", "/index.html"):
+                    return self.send_data(200, *FILES["/login.html"])
+                if self.command == "POST" or path not in LOGIN_FILES:
+                    return self.send_data(401, encode({"login": True, "error": "Войдите на вечеринку."}))
+        else:
+            host = secrets.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + TOKEN).encode())
         if self.command == "POST":
-            require(path in ("/api/login", "/api/action"), "Адрес не найден.", 404)
+            require(path in ("/api/login", "/api/action", "/api/logout"), "Адрес не найден.", 404)
             require(self.headers.get_content_type() == "application/json", "Ожидается JSON.", 415)
             n = int(self.headers.get("Content-Length", 0))
             require(0 < n <= 16384, "Неверный размер запроса.", 413)
             data = json.loads(self.rfile.read(n).decode())
             require(isinstance(data, dict))
             if path == "/api/login":
-                authenticate(self.client_address[0], data.get("code"))
-                reply = dict(token=TOKEN, **access(host=True))
+                entry = bool(PUBLIC_IP) and data.get("entry") is True
+                host = authenticate(ip, data.get("code"), allow_guest=entry)
+                if PUBLIC_IP:
+                    cookie = session_cookie(sid, host)
+                    reply = {"ok": True} if entry else access(host=host)
+                else:
+                    reply = dict(token=TOKEN, **access(host=True))
+            elif path == "/api/logout":
+                require(PUBLIC_IP, "Адрес не найден.", 404)
+                cookie = session_cookie(sid)
+                reply = {"ok": True}
             else:
                 require(host, "Войдите как ведущий.", 401)
                 reply = access(data, host=True)
-            self.send_data(200, encode(reply))
+            self.send_data(200, encode(reply), cookie=cookie)
         elif path == "/api/state":
-            self.send_data(200, encode(access(host=host)))
+            self.send_data(200, encode(access(host=host and not self.headers.get("X-Screen"))))
         elif path == "/api/hints":
             require(host, "Войдите как ведущий.", 401)
             self.send_data(200, encode(HINTS))
-        elif path in FILES:
+        elif path in FILES and path != "/login.html":
             data, mime = FILES[path]
+            if PUBLIC_IP and path not in LOGIN_FILES:
+                return self.send_data(200, data, mime)
             tag = '"' + str(hash(data)) + '"'
             if self.headers.get("If-None-Match") == tag:
                 self.send_data(304, b"", mime, tag)
@@ -256,7 +337,7 @@ class Server(ThreadingHTTPServer):
     slots = threading.BoundedSemaphore(32)
 
     def verify_request(self, request, client_address):
-        return local_address(client_address[0])
+        return client_address[0] == "127.0.0.1" if PUBLIC_IP else local_address(client_address[0])
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -279,6 +360,12 @@ if __name__ == "__main__":
     init_db()
     bind = os.getenv("SNEG_BIND", "127.0.0.1")
     port = int(os.getenv("PORT", "8080"))
+    if PUBLIC_IP:
+        if (bind != "127.0.0.1" or not ipaddress.IPv4Address(PUBLIC_IP).is_global
+                or len(GUEST_CODE) < 10 or len(CODE) < 16 or GUEST_CODE == CODE):
+            sys.exit("Проверьте IP, привязку к 127.0.0.1 и два разных кода в настройках HTTPS.")
+    elif GUEST_CODE:
+        sys.exit("При наличии гостевого кода требуется SNEG_PUBLIC_IP.")
     if not CODE:
         CODE = str(secrets.randbelow(90000000) + 10000000)
         print(f"Код ведущего на этот запуск: {CODE}", flush=True)

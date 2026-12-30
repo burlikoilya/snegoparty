@@ -9,7 +9,8 @@ let favorites = new Set(read("sneg-fav",[]));
 let token = read("sneg-session",""), host = false, offset = 0;
 let state = {rev:-1, players:[], active:null, played:[], history:[]}, games = [], byId = {};
 let page = "games", category = 0, pendingAuth, noticeTimeout, ready = false, writing = false, polling = false;
-let hints=null, queue=Promise.resolve();
+let hints=null, queue=Promise.resolve(), protectedSite=false;
+const guestView = () => protectedSite && !host;
 const esc = s => String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const plural = (n, one, few, many) => n%100>=11 && n%100<=14 ? many : n%10===1 ? one : n%10>=2 && n%10<=4 ? few : many;
 const persons = n => n+" "+plural(n,"участник","участника","участников");
@@ -31,7 +32,8 @@ function report(msg){
 }
 async function request(path,data){
   const headers={};
-  if(token && page!=="screen") headers.Authorization="Bearer "+token;
+  if(page==="screen") headers["X-Screen"]="1";
+  else if(token && !protectedSite) headers.Authorization="Bearer "+token;
   if(data) headers["Content-Type"]="application/json";
   let res;
   try{
@@ -39,7 +41,8 @@ async function request(path,data){
   }catch{throw Error("Нет связи с сервером. Проверьте подключение и счёт перед повтором.")}
   const result=await res.json();
   if(!res.ok){
-    if(res.status===401){token="";save("sneg-session","");host=false}
+    if(res.status===401 && result.login){location.reload()}
+    if(res.status===401 && !protectedSite){token="";save("sneg-session","");host=false}
     const err=Error(result.error || "Ошибка сервера.");err.status=res.status;throw err;
   }
   return result;
@@ -50,8 +53,11 @@ function accept(response,force=false){
   if(next.rev<state.rev)return;
   offset=now-Date.now();
   if(next.rev===state.rev && host===response.host && !force)return;
+  const oldHost=host;
   state=next;
+  protectedSite=!!response.protected;
   host=response.host;
+  if(protectedSite && oldHost && !host && modal.open)modal.close();
   if(!host)hints=null;
   if(ready){
     render();
@@ -83,7 +89,7 @@ $("#loginForm").onsubmit=async e=>{
   try{
     const r=await request("/api/login",{code:e.target.elements.code.value.trim()});
     if(!auth.open)return;
-    token=r.token;save("sneg-session",token);
+    if(r.token){token=r.token;save("sneg-session",token)}
     auth.close();e.target.reset();accept(r,true);
     if(pendingAuth)pendingAuth(true);pendingAuth=null;
   }catch(err){$("#auth .error").textContent=err.message}
@@ -122,6 +128,7 @@ function navigate(){
 }
 function render(){
   const catalog=page==="games";
+  document.body.classList.toggle("guest",guestView());
   $("#top").hidden=page==="screen";
   $("#catalog").hidden=!catalog;$("#other").hidden=catalog;
   $("#nav").innerHTML=Object.entries(pages).map(([name,[ic,title]])=>`<a href="#${name}" ${page===name?'aria-current="page"':''}>${icon(ic)}${title}</a>`).join("");
@@ -134,7 +141,8 @@ function render(){
       (favorites.size?`<div class="grid">${games.filter(g=>favorites.has(g.id)).map(card).join("")}</div>`:
         empty("heart","Здесь пока нет игр","Нажмите на сердечко на обложке игры, чтобы добавить её в избранное.",'<a href="#games" class="btn primary">Выбрать игры</a>'));
   }else if(page==="players"){
-    $("#other").innerHTML=heading("Участники",persons(state.players.length),addButton()) + current() +
+    if(guestView())$("#other").innerHTML=heading("Участники",persons(state.players.length),screenLink())+current()+rankings(true);
+    else $("#other").innerHTML=heading("Участники",persons(state.players.length),addButton()) + current() +
       (state.players.length ? `<section class="panel">${scoreRows(true)}</section>${historyMarkup()}` :
       empty("people","Добавьте первых участников","Можно ввести сразу всю компанию через запятую.",addButton()));
   }else if(page==="rank"){
@@ -209,7 +217,7 @@ function historyMarkup(){
 }
 function rankings(tv){
   const rows=[...state.players].sort((a,b)=>b.score-a.score);
-  if(!rows.length)return empty("trophy","Табло ждёт игроков",tv?"Ведущий добавит участников на своём устройстве.":"Добавьте участников и начисляйте баллы за конкурсы.",tv?"":addButton());
+  if(!rows.length)return empty("trophy","Табло ждёт игроков",(tv||guestView())?"Ведущий добавит участников на своём устройстве.":"Добавьте участников и начисляйте баллы за конкурсы.",(tv||guestView())?"":addButton());
   let place=0;
   return `<section class="panel ranking">${rows.map((p,i)=>{
     if(!i||p.score!==rows[i-1].score)place=i+1;
@@ -238,6 +246,7 @@ function standard(title,contents){
   return `<h2 id="modal-title">${esc(title)}</h2>${contents}<p class="error" role="alert"></p>`;
 }
 function hintsFor(g){
+  if(guestView())return "";
   if(!host || !hints)return `<button class="link" data-do="hints" data-id="${g.id}">Подсказки ведущему ${icon('down',18)}</button>`;
   return `<details class="hints"><summary>Подсказки ведущему${icon('down',18)}</summary>
     ${hints[g.id].map(t=>`<p>${esc(t)}</p>`).join("")}</details>`;
@@ -251,9 +260,9 @@ function rules(g){
 function openGame(id){
   const g=byId[id];if(!g)return;
   returnGame=null;
-  if(state.active===id){openRound(g);return}
+  if(state.active===id && !guestView()){openRound(g);return}
   show("game",`<div class="game-top"><div class="thumb">${art(g)}</div><div><span class="kicker">${types[g.cat][1]}</span><h2 id="modal-title">${esc(g.title)}</h2>${meta(g)}</div></div>
-    ${rules(g)}<div class="foot"><div class="error" role="alert"></div>${state.active?
+    ${rules(g)}<div class="foot"><div class="error" role="alert"></div>${guestView()?screenLink():state.active?
     `<button class="btn muted full" data-do="game" data-id="${state.active}">К текущей игре ${icon("arrow")}</button>`:
     `<button data-do="start" data-id="${id}" class="btn primary full">${icon("play",17)}${state.played.includes(id)?"Сыграть ещё раз":"Начать игру"}</button>`}</div>`,id);
 }
@@ -318,6 +327,20 @@ function goBack(){
   returnGame=null;
 }
 function settings(){
+  if(protectedSite){
+    const who=host?"Вы вошли как ведущий. Вы можете управлять играми и менять счёт.":"Вы вошли как гость. Можно смотреть правила и результаты.";
+    const manage=host?
+      '<h3>Новая вечеринка</h3><p>Обнулить баллы, историю и сыгранные игры. Имена можно оставить.</p><button class="btn muted full" data-do="reset">Начать заново</button>':
+      '<button class="btn primary full" data-do="login">Войти как ведущий</button>';
+    show("settings",standard("Настройки",`<p>${who}</p>
+      ${manage}
+      <h3>Табло для гостей</h3><p>На другом устройстве откройте ссылку и введите только гостевой код.</p>
+      <input class="url" aria-label="Адрес табло" readonly value="${esc(location.origin + '/#screen')}">
+      ${screenLink()}
+      <h3>Завершить сеанс</h3><p>Выход закроет доступ во всех вкладках этого браузера.</p>
+      <button class="btn muted full" data-do="logout">Выйти</button>`));
+    return;
+  }
   show("settings",standard("Настройки",`<p>${host?"Вы вошли как ведущий. Ваши изменения сохраняются на сервере.":"Игры и рейтинг доступны всем. Для управления вечеринкой нужен код ведущего."}</p>
   <button class="btn ${host?'muted':'primary'} full" data-do="${host?'logout':'login'}">${icon("key",17)}${host?'Выйти из режима ведущего':'Войти как ведущий'}</button>
   <h3>Табло для гостей</h3><p>Откройте этот адрес на телевизоре или другом устройстве в вашей сети.</p>
@@ -367,7 +390,13 @@ document.addEventListener("click", async e=>{
     case "close":modal.close();break;
     case "noauth":auth.close();break;
     case "login":if(await asHost())settings();break;
-    case "logout":token="";save("sneg-session","");host=false;hints=null;state.history=[];modal.close();render();toast("Вы вышли из режима ведущего");break;
+    case "logout":
+      if(protectedSite){
+        try{await request("/api/logout",{});location.reload()}
+        catch(error){report(error.message)}
+        break;
+      }
+      token="";save("sneg-session","");host=false;hints=null;state.history=[];modal.close();render();toast("Вы вышли из режима ведущего");break;
     case "hints":
       if(await asHost()){
         try{
@@ -442,7 +471,7 @@ $("#query").addEventListener("input",renderGrid);
 window.addEventListener("hashchange",navigate);
 window.addEventListener("storage",e=>{
   if(e.key==="sneg-fav"){favorites=new Set(read("sneg-fav",[]));render()}
-  if(e.key==="sneg-session"){token=read("sneg-session","");poll()}
+  if(!protectedSite && e.key==="sneg-session"){token=read("sneg-session","");poll()}
 });
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll()});
 async function init(){

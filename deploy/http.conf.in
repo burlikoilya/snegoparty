@@ -1,0 +1,16 @@
+# Managed by Snegoparty
+server {
+    listen 80;
+    server_name @IP@;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/snegoparty-acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location / {
+        if ($request_method !~ ^(GET|HEAD)$) { return 405; }
+        return 308 https://@IP@$request_uri;
+    }
+}

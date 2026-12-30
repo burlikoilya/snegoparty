@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a1121">
+  <title>Вход на вечеринку · Снегопати</title>
+  <link rel="icon" href="/snow.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/login.js"></script>
+</head>
+<body class="entrance">
+  <main class="welcome">
+    <div class="welcome-banner">
+      <div class="brand"><img alt="" src="/snow.svg" width="38" height="38">Снегопати</div>
+    </div>
+    <form id="enter" method="post">
+      <h1>Вход на вечеринку</h1>
+      <p id="help">Для просмотра игр и счёта введите код гостя. Для управления играми используйте код ведущего.</p>
+      <label class="field" for="code">Код доступа</label>
+      <div class="field secret">
+        <input id="code" type="password" maxlength="128" required autocomplete="current-password" autocapitalize="none" spellcheck="false" aria-describedby="help" autofocus>
+        <button id="reveal" type="button" aria-controls="code">Показать</button>
+      </div>
+      <p id="message" class="error" role="alert"></p>
+      <button class="btn primary full" type="submit">Войти</button>
+      <noscript>Для входа нужен JavaScript.</noscript>
+    </form>
+  </main>
+</body>
+</html>
