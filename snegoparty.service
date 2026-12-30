@@ -1,0 +1,29 @@
+[Unit]
+Description=Snegoparty - New Year party host and scoreboard
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=snegoparty
+StateDirectoryMode=0700
+WorkingDirectory=/opt/snegoparty
+EnvironmentFile=/etc/snegoparty.conf
+Environment=SNEG_DATA=/var/lib/snegoparty
+ExecStart=/usr/bin/python3 -I -B -u /opt/snegoparty/server.py
+Restart=on-failure
+RestartSec=4
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
